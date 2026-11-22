@@ -1,0 +1,86 @@
+{
+  "model_name": "Dapoer Cia Multi-Output MLP",
+  "sklearn_version": "1.6.1",
+  "best_config": {
+    "hidden_layer_sizes": [
+      64,
+      32
+    ],
+    "activation": "relu",
+    "alpha": 0.01,
+    "solver": "lbfgs",
+    "max_iter": 2000,
+    "random_state": 42
+  },
+  "feature_cols": [
+    "jumlah_pouch"
+  ],
+  "target_cols": [
+    "tepung_terigu_gr",
+    "gula_halus_gr",
+    "telur_butir",
+    "blue_band_gr",
+    "wijen_gr",
+    "vanili_gr",
+    "baking_powder_gr",
+    "garam_sdt",
+    "minyak_goreng_l",
+    "packaging_pouch_pcs"
+  ],
+  "trained_samples": 174,
+  "min_trained_pouch": 5,
+  "max_trained_pouch": 50,
+  "biaya_tetap_produksi_rp": 40000,
+  "harga_satuan_okt2026": {
+    "tepung_terigu_gr": {
+      "nama": "Tepung terigu",
+      "satuan": "gram",
+      "harga": 13.0
+    },
+    "gula_halus_gr": {
+      "nama": "Gula halus",
+      "satuan": "gram",
+      "harga": 32.0
+    },
+    "telur_butir": {
+      "nama": "Telur",
+      "satuan": "butir",
+      "harga": 1875.0
+    },
+    "blue_band_gr": {
+      "nama": "Blue Band",
+      "satuan": "gram",
+      "harga": 36.0
+    },
+    "wijen_gr": {
+      "nama": "Wijen",
+      "satuan": "gram",
+      "harga": 55.0
+    },
+    "vanili_gr": {
+      "nama": "Vanili",
+      "satuan": "gram",
+      "harga": 350.0
+    },
+    "baking_powder_gr": {
+      "nama": "Baking powder",
+      "satuan": "gram",
+      "harga": 177.78
+    },
+    "garam_sdt": {
+      "nama": "Garam",
+      "satuan": "sdt",
+      "harga": 132.53
+    },
+    "minyak_goreng_l": {
+      "nama": "Minyak goreng",
+      "satuan": "liter",
+      "harga": 24000.0
+    },
+    "packaging_pouch_pcs": {
+      "nama": "Packaging pouch",
+      "satuan": "pouch",
+      "harga": 2800.0
+    }
+  }
+}
