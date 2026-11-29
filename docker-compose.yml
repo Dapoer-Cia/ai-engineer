@@ -5,3 +5,35 @@ services:
     ports:
       - "8000:8000"
     restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - whisper_cache:/root/.cache/huggingface
+      - ./data:/workspace/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  dapoer-cia-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    container_name: dapoer-cia-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - AI_API_BASE_URL=http://dapoer-cia-ai:8000
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      dapoer-cia-ai:
+        condition: service_healthy
+
+volumes:
+  whisper_cache:
+    driver: local
+
+    
