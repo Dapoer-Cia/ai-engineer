@@ -1,17 +1,33 @@
 import json
+import logging
+import time
 from pathlib import Path
 from typing import Dict, Any, Optional
 
 import joblib
 import numpy as np
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from app.schemas.extraction import ExtractTextRequest, ExtractionResponse
+from app.services.extractor import extract_items
+from fastapi import UploadFile, File
+from app.services.transcriber import (
+    transcribe_and_extract,
+    AudioDurationError,
+    ALLOWED_EXTENSIONS,
+)
+
+logger = logging.getLogger(__name__)
+
 app = FastAPI(
-    title="Dapoer Cia AI Service — Estimasi Bahan Baku",
-    description="API Multi-Output MLP untuk memprediksi kebutuhan 10 bahan baku Onde Ketawa per batch PO.",
-    version="1.0.0",
+    title="Dapoer Cia AI Service",
+    description=(
+        "Multi-Output MLP untuk estimasi bahan baku Onde Ketawa (v1) + "
+        "Groq LLM Extraction untuk catatan belanja teks & suara (v2)."
+    ),
+    version="2.0.0",
 )
 
 app.add_middleware(
@@ -136,3 +152,68 @@ def predict_ingredients(req: PredictRequest) -> Dict[str, Any]:
         },
         "bahan_baku": daftar_bahan,
     }
+
+
+@app.post(
+    "/api/v1/extract-text",
+    response_model=ExtractionResponse,
+    summary="Extract shopping items from text",
+    description=(
+        "Extract structured shopping items, standardized units, and ±15% price anomaly flags "
+        "from Indonesian text."
+    ),
+    tags=["Extraction"],
+)
+def extract_text(req: ExtractTextRequest) -> ExtractionResponse:
+    try:
+        return extract_items(req.text)
+    except RuntimeError as exc:
+        logger.error("Configuration error: %s", exc)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        logger.warning("Invalid LLM response: %s", exc)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error during extract-text")
+        raise HTTPException(status_code=500, detail="Internal server error.") from exc
+
+
+@app.post(
+    "/api/v1/extract-voice",
+    response_model=ExtractionResponse,
+    summary="Extract shopping items from voice note",
+    description=(
+        "Accepts audio files (ogg, wav, mp3, m4a), converts via FFmpeg, validates duration (1.5s-60s), "
+        "transcribes with faster-whisper, and extracts structured items via Groq."
+    ),
+    tags=["Extraction"],
+)
+async def extract_voice(
+    file: UploadFile = File(
+        ...,
+        description=f"Audio file. Supported formats: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
+    ),
+) -> ExtractionResponse:
+    try:
+        audio_bytes = await file.read()
+    except Exception as exc:
+        logger.error("Failed to read uploaded file: %s", exc)
+        raise HTTPException(status_code=400, detail="Gagal membaca file yang diupload.") from exc
+
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="File audio kosong.")
+
+    filename = file.filename or "audio.ogg"
+
+    try:
+        return transcribe_and_extract(audio_bytes, filename)
+    except AudioDurationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        logger.error("Runtime error during extract-voice: %s", exc)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error during extract-voice")
+        raise HTTPException(status_code=500, detail="Internal server error.") from exc
