@@ -1,0 +1,439 @@
+"""Telegram bot for Dapoer Cia expense recording (text & voice note)."""
+
+import logging
+import sys
+from pathlib import Path
+
+import httpx
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+from app.core.config import settings
+from bot.storage import save_transaction, get_transaction_count
+
+logging.basicConfig(
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
+VOICE_MIN_DURATION_SEC: int = 2
+VOICE_MAX_DURATION_SEC: int = 60
+
+PENDING_KEY = "pending_transaction"
+PENDING_MSG_ID_KEY = "pending_msg_id"
+
+
+def _format_rupiah(amount: int) -> str:
+    """Format an integer amount into Rupiah string (e.g. 'Rp 26.000')."""
+    return f"Rp {amount:,.0f}".replace(",", ".")
+
+
+def _format_response_message(data: dict, source: str = "text") -> str:
+    """
+    Format ExtractionResponse dict → string Markdown v2 siap kirim ke Telegram.
+
+    Args:
+        data  : dict dari JSON response API
+        source: "text" atau "voice"
+    """
+    lines: list[str] = []
+
+    # Header: transkripsi (hanya untuk voice)
+    if source == "voice" and data.get("raw_transcript"):
+        transcript = _escape_md(data["raw_transcript"])
+        lines.append("🎙️ *Transkripsi:*")
+        lines.append(f'_"{transcript}"_')
+        lines.append("")
+
+    # Daftar item
+    items = data.get("items", [])
+    if not items:
+        lines.append("⚠️ Tidak ada item belanja yang terdeteksi\\.")
+        lines.append("Coba kirim ulang dengan pengucapan yang lebih jelas\\.")
+        return "\n".join(lines)
+
+    lines.append("📦 *Daftar Belanja:*")
+    for i, item in enumerate(items, 1):
+        nama = item["nama_bahan"]
+        jumlah_asal = item["jumlah_asal"]
+        satuan_asal = item["satuan_asal"]
+        jumlah_baku = item["jumlah_baku"]
+        satuan_baku = item["satuan_baku"]
+        harga = item["total_harga_rp"]
+
+        jumlah_str = f"{jumlah_asal:g} {satuan_asal}"
+        if satuan_asal.lower() != satuan_baku.lower():
+            jumlah_str += f" ➜ {jumlah_baku:g} {satuan_baku}"
+
+        lines.append(f"\n*{i}\\. {_escape_md(nama)}*")
+        lines.append(f"   ├ Jumlah: {_escape_md(jumlah_str)}")
+        if harga > 0:
+            lines.append(f"   └ Harga: {_escape_md(_format_rupiah(harga))}")
+        else:
+            lines.append("   └ Harga: _tidak disebutkan_")
+
+        if item.get("is_price_anomaly") and item.get("anomaly_reason"):
+            lines.append(f"   ⚠️ _{_escape_md(item['anomaly_reason'])}_")
+
+    total = data.get("total_pengeluaran_rp", 0)
+    lines.append("")
+    lines.append(f"💰 *Total Pengeluaran: {_escape_md(_format_rupiah(total))}*")
+
+    latency = data.get("latency_ms", 0)
+    if source == "voice":
+        stt_ms = data.get("stt_latency_ms") or 0
+        lines.append(f"⏱ _Diproses dalam {_escape_md(f'{latency/1000:.1f}')}s \\(STT: {stt_ms}ms\\)_")
+    else:
+        lines.append(f"⏱ _Diproses dalam {_escape_md(f'{latency/1000:.1f}')}s_")
+
+    if data.get("has_anomaly"):
+        lines.append("")
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+        lines.append("⚠️ *PERINGATAN ANOMALI HARGA\\!*")
+        lines.append(
+            "_Harga satu atau lebih item menyimpang \\>15% dari acuan\\. "
+            "Mohon cek kembali sebelum menyimpan\\._"
+        )
+
+    return "\n".join(lines)
+
+
+def _escape_md(text: str) -> str:
+    """Escape Telegram MarkdownV2 reserved characters."""
+    special = r"\_*[]()~`>#+-=|{}.!"
+    return "".join(f"\\{c}" if c in special else c for c in str(text))
+
+
+async def _safe_delete(msg) -> None:
+    """Delete a Telegram message silently if it no longer exists."""
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+
+
+def _build_confirm_keyboard(has_anomaly: bool = False) -> InlineKeyboardMarkup:
+    """Build [Save] [Cancel] inline keyboard."""
+    save_label = "✅ Simpan Tetap" if has_anomaly else "✅ Simpan"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(save_label, callback_data="action:save"),
+            InlineKeyboardButton("❌ Batal", callback_data="action:cancel"),
+        ]
+    ])
+
+
+async def _call_extract_text(text: str) -> dict:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(
+            f"{settings.ai_api_base_url}/api/v1/extract-text",
+            json={"text": text},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def _call_extract_voice(audio_bytes: bytes, filename: str) -> dict:
+    async with httpx.AsyncClient(timeout=180.0) as client:
+        resp = await client.post(
+            f"{settings.ai_api_base_url}/api/v1/extract-voice",
+            files={"file": (filename, audio_bytes, "audio/ogg")},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /start command."""
+    name = update.effective_user.first_name or "Bu"
+    await update.message.reply_text(
+        f"Halo {name}\\! 👋 Selamat datang di *Dapoer Cia Bot* 🍪\n\n"
+        "Bot ini membantu Bu Eka mencatat pengeluaran belanja bahan kue "
+        "secara otomatis\\.\n\n"
+        "Caranya gampang banget:\n"
+        "🎙️ Kirim *voice note* catatan belanja, atau\n"
+        "⌨️ Ketik langsung pesannya\n\n"
+        "Contoh: _\"Beli terigu 2 kilo 26 ribu\"_\n\n"
+        "Ketik /help untuk panduan lengkap\\.",
+        parse_mode=ParseMode.MARKDOWN_V2,
+    )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /help command."""
+    await update.message.reply_text(
+        "📖 *Panduan Dapoer Cia Bot*\n\n"
+        "*Cara Kirim Belanja:*\n"
+        "1\\. Rekam voice note \\(2\\-60 detik\\)\n"
+        "2\\. Atau ketik langsung pesannya\n\n"
+        "*Contoh kalimat yang bisa dikenali:*\n"
+        "• _\"Beli terigu segitiga biru 2 kilo 26 ribu\"_\n"
+        "• _\"Minyak bimoli 2 liter 48 ribu, sama telur sekilo 30 ribu\"_\n"
+        "• _\"Gula halus setengah kilo eh maaf seperempat kilo aja 8 ribu\"_\n\n"
+        "*Merek yang dikenali:*\n"
+        "Segitiga Biru, Bogasari, Bimoli, Blue Band, Palmia, Claris, "
+        "Koepoe\\-Koepoe, Dolphin, dan banyak lagi\\.\n\n"
+        "*Setelah bot tampilkan hasil:*\n"
+        "✅ Klik *Simpan* jika data sudah benar\n"
+        "❌ Klik *Batal* untuk abaikan\n\n"
+        "⚠️ Jika ada peringatan harga, mohon cek ulang sebelum simpan\\.",
+        parse_mode=ParseMode.MARKDOWN_V2,
+    )
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Validate voice duration, download audio, call /extract-voice, and prompt confirmation."""
+    voice = update.message.voice
+    duration = voice.duration
+
+    if duration < VOICE_MIN_DURATION_SEC:
+        await update.message.reply_text(
+            f"⏱ Voice note terlalu pendek \\({duration}s\\)\\.\n"
+            f"Minimal *{VOICE_MIN_DURATION_SEC} detik* ya Bu\\. "
+            f"Coba rekam ulang dengan lebih jelas\\!",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+        return
+
+    if duration > VOICE_MAX_DURATION_SEC:
+        await update.message.reply_text(
+            f"⏱ Voice note terlalu panjang \\({duration}s\\)\\.\n"
+            f"Maksimal *{VOICE_MAX_DURATION_SEC} detik* per pesan\\. "
+            f"Mohon pisah jadi beberapa voice note ya Bu\\!",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+        return
+
+    loading_msg = await update.message.reply_text(
+        "🔄 Lagi proses voice note Bu\\.\\.\\. sebentar ya\\!",
+        parse_mode=ParseMode.MARKDOWN_V2,
+    )
+
+    try:
+        tg_file = await context.bot.get_file(voice.file_id)
+        audio_bytes = await tg_file.download_as_bytearray()
+        logger.info(
+            "Voice note downloaded: %d bytes, duration %ds (user: %s)",
+            len(audio_bytes),
+            duration,
+            update.effective_user.username,
+        )
+
+        data = await _call_extract_voice(bytes(audio_bytes), "voice_note.ogg")
+        await _safe_delete(loading_msg)
+        await _send_extraction_result(update, context, data, source="voice")
+
+    except httpx.HTTPStatusError as exc:
+        await _safe_delete(loading_msg)
+        detail = ""
+        try:
+            detail = exc.response.json().get("detail", "")
+        except Exception:
+            pass
+        await update.message.reply_text(
+            f"❌ Gagal memproses voice note\\.\n"
+            f"_{_escape_md(detail or str(exc))}_\n\n"
+            f"Coba kirim ulang ya Bu\\!",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+    except httpx.TimeoutException:
+        await _safe_delete(loading_msg)
+        await update.message.reply_text(
+            "⏱️ Proses voice note timeout\\.\n"
+            "Jika ini pertama kali, server mungkin baru selesai mengunduh model Whisper\\. "
+            "Silakan coba kirim ulang ya Bu\\!",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+    except httpx.RequestError:
+        await _safe_delete(loading_msg)
+        await update.message.reply_text(
+            "❌ Tidak bisa terhubung ke server AI\\.\n"
+            "Pastikan server sudah berjalan, lalu coba lagi\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+    except Exception as exc:
+        logger.exception("Error saat handle_voice")
+        await _safe_delete(loading_msg)
+        await update.message.reply_text(
+            "❌ Terjadi kesalahan tidak terduga\\. Coba lagi ya Bu\\!",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Send text message to /extract-text and prompt confirmation."""
+    text = update.message.text.strip()
+    if not text:
+        return
+
+    loading_msg = await update.message.reply_text(
+        "🔄 Lagi proses pesannya Bu\\.\\.\\. sebentar ya\\!",
+        parse_mode=ParseMode.MARKDOWN_V2,
+    )
+
+    try:
+        data = await _call_extract_text(text)
+        await _safe_delete(loading_msg)
+        await _send_extraction_result(update, context, data, source="text")
+
+    except httpx.HTTPStatusError as exc:
+        await _safe_delete(loading_msg)
+        detail = ""
+        try:
+            detail = exc.response.json().get("detail", "")
+        except Exception:
+            pass
+        await update.message.reply_text(
+            f"❌ Gagal memproses pesan\\.\n"
+            f"_{_escape_md(detail or str(exc))}_\n\n"
+            f"Coba kirim ulang ya Bu\\!",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+    except httpx.TimeoutException:
+        await _safe_delete(loading_msg)
+        await update.message.reply_text(
+            "⏱️ Server AI terlalu lama merespons \\(timeout\\)\\.\n"
+            "Silakan coba kirim ulang ya Bu\\!",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+    except httpx.RequestError:
+        await _safe_delete(loading_msg)
+        await update.message.reply_text(
+            "❌ Tidak bisa terhubung ke server AI\\.\n"
+            "Pastikan server sudah berjalan, lalu coba lagi\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+    except Exception:
+        logger.exception("Error handling text message")
+        await _safe_delete(loading_msg)
+        await update.message.reply_text(
+            "❌ Terjadi kesalahan tidak terduga\\. Coba lagi ya Bu\\!",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+
+
+async def _send_extraction_result(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    data: dict,
+    source: str,
+) -> None:
+    """Format extraction result, store pending draft, and send with confirm buttons."""
+    context.user_data[PENDING_KEY] = data
+
+    has_anomaly = data.get("has_anomaly", False)
+    message_text = _format_response_message(data, source=source)
+    keyboard = _build_confirm_keyboard(has_anomaly=has_anomaly)
+
+    sent_msg = await update.message.reply_text(
+        message_text,
+        parse_mode=ParseMode.MARKDOWN_V2,
+        reply_markup=keyboard,
+    )
+    context.user_data[PENDING_MSG_ID_KEY] = sent_msg.message_id
+
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle inline keyboard confirmation (save or cancel)."""
+    query = update.callback_query
+    await query.answer()
+
+    action = query.data
+    pending = context.user_data.get(PENDING_KEY)
+
+    if action == "action:save":
+        if not pending:
+            await query.edit_message_text(
+                "⚠️ Data tidak ditemukan\\. Silakan kirim ulang\\.",
+                parse_mode=ParseMode.MARKDOWN_V2,
+            )
+            return
+
+        try:
+            save_transaction(pending)
+            count = get_transaction_count()
+            total = pending.get("total_pengeluaran_rp", 0)
+
+            await query.edit_message_text(
+                f"✅ *Data berhasil disimpan\\!*\n\n"
+                f"💰 Total: {_escape_md(_format_rupiah(total))}\n"
+                f"📊 Total transaksi tersimpan: {count}\n\n"
+                f"_Terima kasih Bu Eka\\! 🙏_",
+                parse_mode=ParseMode.MARKDOWN_V2,
+            )
+            logger.info(
+                "Transaksi disimpan oleh user %s: Rp %d",
+                update.effective_user.username,
+                total,
+            )
+        except Exception as exc:
+            logger.exception("Gagal menyimpan transaksi")
+            await query.edit_message_text(
+                f"❌ Gagal menyimpan\\: _{_escape_md(str(exc))}_\n"
+                f"Coba lagi ya Bu\\!",
+                parse_mode=ParseMode.MARKDOWN_V2,
+            )
+        finally:
+            context.user_data.pop(PENDING_KEY, None)
+            context.user_data.pop(PENDING_MSG_ID_KEY, None)
+
+    elif action == "action:cancel":
+        context.user_data.pop(PENDING_KEY, None)
+        context.user_data.pop(PENDING_MSG_ID_KEY, None)
+
+        await query.edit_message_text(
+            "❌ *Pencatatan dibatalkan\\.*\n\n"
+            "_Silakan kirim ulang voice note atau pesan teks "
+            "jika ingin mencatat belanja baru\\._",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+        logger.info(
+            "Transaksi dibatalkan oleh user %s",
+            update.effective_user.username,
+        )
+
+
+def main() -> None:
+    """Initialize and run the Telegram bot in polling mode."""
+    token = settings.telegram_bot_token
+    if not token:
+        raise RuntimeError(
+            "TELEGRAM_BOT_TOKEN tidak ditemukan. "
+            "Pastikan file .env berisi TELEGRAM_BOT_TOKEN yang valid."
+        )
+
+    logger.info("Memulai Dapoer Cia Bot (polling mode)...")
+    logger.info("API URL: %s", settings.ai_api_base_url)
+
+    app = Application.builder().token(token).build()
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_handler(CallbackQueryHandler(handle_callback, pattern="^action:"))
+
+    logger.info("Bot siap! Tekan Ctrl+C untuk berhenti.")
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
