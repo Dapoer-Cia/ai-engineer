@@ -17,3 +17,9 @@ Thumbs.db
 
 # Jupyter / Colab checkpoints
 .ipynb_checkpoints/
+
+# Pytest cache
+.pytest_cache/
+
+# Local transaction storage (swap ke API Fullstack di prod)
+data/
