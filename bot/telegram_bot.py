@@ -1,6 +1,7 @@
 """Telegram bot for Dapoer Cia expense recording (text & voice note)."""
 
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -30,6 +31,8 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+# httpx mencatat URL lengkap Telegram API yang memuat bot token; jangan tampilkan di log
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 VOICE_MIN_DURATION_SEC: int = 2
 VOICE_MAX_DURATION_SEC: int = 60
@@ -37,10 +40,76 @@ VOICE_MAX_DURATION_SEC: int = 60
 PENDING_KEY = "pending_transaction"
 PENDING_MSG_ID_KEY = "pending_msg_id"
 
+# Batas input sama dengan PredictRequest di app/main.py
+PREDICT_MIN_POUCH: int = 1
+PREDICT_MAX_POUCH: int = 500
+_POUCH_ARG_RE = re.compile(r"^\s*(\d+)\s*(pouch|pcs)?\s*$", re.IGNORECASE)
+
 
 def _format_rupiah(amount: int) -> str:
     """Format an integer amount into Rupiah string (e.g. 'Rp 26.000')."""
     return f"Rp {amount:,.0f}".replace(",", ".")
+
+
+def _format_angka(value: float) -> str:
+    """Format angka gaya Indonesia: 1783 → '1.783', 2.91 → '2,91'."""
+    if float(value).is_integer():
+        return f"{int(value):,}".replace(",", ".")
+    return f"{value:g}".replace(".", ",")
+
+
+def _parse_pouch_arg(args: list[str]) -> int | None:
+    """Ambil jumlah pouch dari argumen command, mis. ['30'] atau ['30', 'pouch']."""
+    match = _POUCH_ARG_RE.match(" ".join(args))
+    return int(match.group(1)) if match else None
+
+
+def _format_predict_message(data: dict) -> str:
+    """Format response /api/v1/predict → string MarkdownV2 siap kirim ke Telegram."""
+    pouch = data["input"]["jumlah_pouch"]
+    ringkasan = data["ringkasan_biaya"]
+    minyak = data["efisiensi_minyak"]
+
+    lines: list[str] = [
+        f"🧮 *Estimasi Bahan untuk {_escape_md(_format_angka(pouch))} Pouch*",
+        "",
+        "📦 *Kebutuhan Bahan:*",
+    ]
+    for bahan in data["bahan_baku"]:
+        jumlah = f"{_format_angka(bahan['jumlah'])} {bahan['satuan']}"
+        biaya = _format_rupiah(bahan["estimasi_biaya_rp"])
+        lines.append(
+            f"• {_escape_md(bahan['nama_bahan'])}: *{_escape_md(jumlah)}* "
+            f"\\({_escape_md(biaya)}\\)"
+        )
+
+    lines += [
+        "",
+        "💰 *Ringkasan Biaya:*",
+        f"├ Bahan baku: {_escape_md(_format_rupiah(ringkasan['total_biaya_bahan_rp']))}",
+        f"├ Operasional: {_escape_md(_format_rupiah(ringkasan['biaya_operasional_tetap_rp']))}",
+        f"├ *Total produksi: {_escape_md(_format_rupiah(ringkasan['total_biaya_produksi_rp']))}*",
+        f"└ *HPP per pouch: {_escape_md(_format_rupiah(ringkasan['estimasi_hpp_per_pouch_rp']))}*",
+    ]
+
+    if minyak.get("penghematan_liter", 0) > 0:
+        hemat_l = _format_angka(minyak["penghematan_liter"])
+        hemat_rp = _format_rupiah(minyak["penghematan_biaya_rp"])
+        lines += [
+            "",
+            f"🛢️ _Minyak lebih hemat {_escape_md(hemat_l)} L "
+            f"\\({_escape_md(hemat_rp)}\\) dibanding hitungan rata\\-rata_",
+        ]
+
+    if data.get("is_extrapolation"):
+        lines += [
+            "",
+            "━━━━━━━━━━━━━━━━━━━━",
+            "⚠️ *Di luar data latih\\!*",
+            f"_{_escape_md(data.get('warning') or 'Hasil ekstrapolasi, mohon dicek ulang.')}_",
+        ]
+
+    return "\n".join(lines)
 
 
 def _format_response_message(data: dict, source: str = "text") -> str:
@@ -148,6 +217,16 @@ async def _call_extract_text(text: str) -> dict:
         return resp.json()
 
 
+async def _call_predict(jumlah_pouch: int) -> dict:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(
+            f"{settings.ai_api_base_url}/api/v1/predict",
+            json={"jumlah_pouch": jumlah_pouch},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
 async def _call_extract_voice(audio_bytes: bytes, filename: str) -> dict:
     async with httpx.AsyncClient(timeout=180.0) as client:
         resp = await client.post(
@@ -169,6 +248,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "🎙️ Kirim *voice note* catatan belanja, atau\n"
         "⌨️ Ketik langsung pesannya\n\n"
         "Contoh: _\"Beli terigu 2 kilo 26 ribu\"_\n\n"
+        "Mau tahu butuh bahan apa aja buat produksi? "
+        "Ketik /prediksi diikuti jumlah pouch, contoh: `/prediksi 30`\n\n"
         "Ketik /help untuk panduan lengkap\\.",
         parse_mode=ParseMode.MARKDOWN_V2,
     )
@@ -191,9 +272,80 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "*Setelah bot tampilkan hasil:*\n"
         "✅ Klik *Simpan* jika data sudah benar\n"
         "❌ Klik *Batal* untuk abaikan\n\n"
-        "⚠️ Jika ada peringatan harga, mohon cek ulang sebelum simpan\\.",
+        "⚠️ Jika ada peringatan harga, mohon cek ulang sebelum simpan\\.\n\n"
+        "*Estimasi Bahan Produksi:*\n"
+        "Ketik `/prediksi <jumlah pouch>`, contoh `/prediksi 30`\\.\n"
+        "Bot akan hitung kebutuhan 10 bahan, total biaya, dan HPP per pouch\\.",
         parse_mode=ParseMode.MARKDOWN_V2,
     )
+
+
+async def cmd_prediksi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /prediksi <jumlah_pouch>: estimasi kebutuhan bahan via /api/v1/predict."""
+    pouch = _parse_pouch_arg(context.args or [])
+
+    if pouch is None:
+        await update.message.reply_text(
+            "🧮 *Estimasi Bahan Produksi*\n\n"
+            "Ketik jumlah pouch yang mau dibuat setelah perintahnya ya Bu\\.\n"
+            "Contoh: `/prediksi 30`",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+        return
+
+    if not PREDICT_MIN_POUCH <= pouch <= PREDICT_MAX_POUCH:
+        await update.message.reply_text(
+            f"⚠️ Jumlah pouch harus antara *{PREDICT_MIN_POUCH}* "
+            f"sampai *{PREDICT_MAX_POUCH}* ya Bu\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+        return
+
+    loading_msg = await update.message.reply_text(
+        "🔄 Lagi hitung kebutuhan bahan\\.\\.\\. sebentar ya\\!",
+        parse_mode=ParseMode.MARKDOWN_V2,
+    )
+
+    try:
+        data = await _call_predict(pouch)
+        await _safe_delete(loading_msg)
+        await update.message.reply_text(
+            _format_predict_message(data),
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+        logger.info(
+            "Prediksi %d pouch oleh user %s",
+            pouch,
+            update.effective_user.username,
+        )
+
+    except httpx.HTTPStatusError as exc:
+        await _safe_delete(loading_msg)
+        await update.message.reply_text(
+            f"❌ Gagal menghitung estimasi\\.\n_{_escape_md(str(exc))}_",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+    except httpx.TimeoutException:
+        await _safe_delete(loading_msg)
+        await update.message.reply_text(
+            "⏱️ Server AI terlalu lama merespons \\(timeout\\)\\.\n"
+            "Silakan coba lagi ya Bu\\!",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+    except httpx.RequestError:
+        await _safe_delete(loading_msg)
+        await update.message.reply_text(
+            "❌ Tidak bisa terhubung ke server AI\\.\n"
+            "Pastikan server sudah berjalan, lalu coba lagi\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+    except Exception:
+        logger.exception("Error saat cmd_prediksi")
+        await _safe_delete(loading_msg)
+        await update.message.reply_text(
+            "❌ Terjadi kesalahan tidak terduga\\. Coba lagi ya Bu\\!",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
 
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -424,6 +576,7 @@ def main() -> None:
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("prediksi", cmd_prediksi))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(CallbackQueryHandler(handle_callback, pattern="^action:"))
