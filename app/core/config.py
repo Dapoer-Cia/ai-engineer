@@ -14,9 +14,11 @@ class Settings(BaseSettings):
     )
 
     groq_api_key: str = ""
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "qwen/qwen3.8-27b"
     telegram_bot_token: str = ""
     ai_api_base_url: str = "http://localhost:8000"
+    # Shared secret for /api/v1/backend/* (header X-API-Key). Empty = no check (dev only).
+    ai_service_api_key: str = ""
 
 
 @lru_cache(maxsize=1)

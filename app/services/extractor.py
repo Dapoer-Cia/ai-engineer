@@ -22,6 +22,27 @@ logger = logging.getLogger(__name__)
 
 _groq_client: Optional[Groq] = None
 
+NO_ITEMS_MESSAGE = (
+    "Pesan ini tidak terdeteksi sebagai catatan belanja. "
+    "Contoh: \"beli terigu 2 kilo 26 ribu\"."
+)
+INCOMPLETE_MESSAGE = (
+    "Ada data yang belum diisi (lihat missing_fields tiap item). "
+    "Lengkapi dulu sebelum disimpan."
+)
+
+
+def _to_number(value: Any) -> float:
+    """Parse an LLM-provided number; anything unparseable counts as 0 (not mentioned)."""
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).strip().replace(",", "."))
+    except ValueError:
+        return 0.0
+
 
 def _get_groq_client() -> Groq:
     global _groq_client
@@ -70,12 +91,20 @@ Contoh: "gula halus sekilo eh maaf setengah kilo aja 16 ribu" → jumlah_asal: 0
 
 ### 4. Multi-Item dalam Satu Kalimat
 Satu teks bisa mengandung banyak item belanja. Ekstrak SEMUA item yang ditemukan.
-Kata pemisah umum: "sama", "dan", "terus", "plus", "juga", "kemudian", "lalu", "あと".
+Kata pemisah umum: "sama", "dan", "terus", "plus", "juga", "kemudian", "lalu".
 
 ### 5. Harga
 - Ekstrak hanya nominal Rupiah (integer). Jangan konversi satuan harga.
-- Jika harga TIDAK disebutkan untuk suatu item: total_harga_rp = 0.
 - Kata "total" mengacu ke total semua item, bukan per item (kecuali hanya 1 item).
+
+### 5b. Data Tidak Disebutkan — JANGAN MENEBAK
+- Harga tidak disebutkan untuk suatu item → total_harga_rp: 0
+- Jumlah tidak disebutkan → jumlah_asal: 0, satuan_asal: ""
+- Nama bahan tidak disebutkan (mis. "10 kilo harga 130 ribu") → raw_item_name: "", nama_bahan: "Lainnya", is_known_ingredient: false
+- Jangan pernah mengisi angka yang tidak diucapkan user.
+
+### 5c. Bukan Catatan Belanja
+Jika teks sama sekali tidak berisi pembelian bahan (mis. "besok libur ya", "halo", "terima kasih"), kembalikan: {{"items": []}}
 
 ### 6. Satuan — Kembalikan Apa Adanya dari Input User
 Kembalikan satuan persis seperti yang disebut user (lowercase):
@@ -223,17 +252,33 @@ def extract_items(
     total_pengeluaran = 0
 
     for raw in raw_items:
-        nama_bahan: str = str(raw.get("nama_bahan", "Lainnya")).strip()
-        raw_item_name: str = str(raw.get("raw_item_name", "")).strip().lower()
+        if not isinstance(raw, dict):
+            continue
+
+        nama_bahan: str = str(raw.get("nama_bahan") or "Lainnya").strip()
+        raw_item_name: str = str(raw.get("raw_item_name") or "").strip().lower()
         is_known: bool = bool(raw.get("is_known_ingredient", False))
 
         if nama_bahan not in KNOWN_INGREDIENTS_SET:
             nama_bahan = "Lainnya"
             is_known = False
 
-        jumlah_asal: float = float(raw.get("jumlah_asal", 0) or 0)
-        satuan_asal: str = str(raw.get("satuan_asal", "unit")).strip().lower()
-        total_harga_rp: int = int(raw.get("total_harga_rp", 0) or 0)
+        # Nilai kosong/negatif/tidak valid dianggap "tidak disebutkan", bukan ditebak
+        jumlah_asal: float = max(0.0, _to_number(raw.get("jumlah_asal")))
+        satuan_asal: str = str(raw.get("satuan_asal") or "").strip().lower()
+        total_harga_rp: int = max(0, int(round(_to_number(raw.get("total_harga_rp")))))
+
+        missing_fields: list[str] = []
+        if not raw_item_name and not is_known:
+            missing_fields.append("nama_bahan")
+        if jumlah_asal <= 0:
+            missing_fields.append("jumlah")
+        if total_harga_rp <= 0:
+            missing_fields.append("harga")
+
+        # Item kosong total (halusinasi LLM) dibuang
+        if len(missing_fields) == 3:
+            continue
 
         # Konversi satuan deterministik
         if is_known and jumlah_asal > 0:
@@ -265,13 +310,26 @@ def extract_items(
                 deviasi_harga_persen=anomaly_data["deviasi_harga_persen"],
                 is_price_anomaly=anomaly_data["is_price_anomaly"],
                 anomaly_reason=anomaly_data["anomaly_reason"],
+                missing_fields=missing_fields,
+                is_complete=not missing_fields,
             )
         )
 
     total_latency_ms = int((time.monotonic() - t_total_start) * 1000)
 
+    if not extracted_items:
+        status = "no_items"
+        is_complete = False
+        message = NO_ITEMS_MESSAGE
+    else:
+        status = "success"
+        is_complete = all(item.is_complete for item in extracted_items)
+        message = None if is_complete else INCOMPLETE_MESSAGE
+
     return ExtractionResponse(
-        status="success",
+        status=status,
+        message=message,
+        is_complete=is_complete,
         input_text=display_text,
         has_anomaly=has_anomaly,
         total_pengeluaran_rp=total_pengeluaran,

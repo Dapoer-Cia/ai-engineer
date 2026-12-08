@@ -423,9 +423,9 @@ class TestPrediksiHelpers:
         from bot.telegram_bot import _format_predict_message
         msg = _format_predict_message(PREDICT_RESPONSE)
         assert "30 Pouch" in msg
-        assert "1\.783 gram" in msg
+        assert r"1\.783 gram" in msg
         assert "2,91 liter" in msg
-        assert "Rp 12\.754" in msg  # HPP per pouch
+        assert r"Rp 12\.754" in msg  # HPP per pouch
         assert "Di luar data latih" not in msg
 
     def test_format_predict_message_extrapolation(self):
@@ -434,7 +434,7 @@ class TestPrediksiHelpers:
                 "is_extrapolation": True, "warning": "Input 80 pouch melebihi batas."}
         msg = _format_predict_message(data)
         assert "Di luar data latih" in msg
-        assert "Input 80 pouch melebihi batas\." in msg
+        assert r"Input 80 pouch melebihi batas\." in msg
 
 
 class TestCmdPrediksi:

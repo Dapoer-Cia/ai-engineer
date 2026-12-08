@@ -60,10 +60,64 @@ class ExtractedItem(BaseModel):
         default=None,
         description="Human-readable anomaly warning, or None.",
     )
+    missing_fields: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Fields the user did not mention ('nama_bahan', 'jumlah', 'harga'). "
+            "The system never guesses these; the user must fill them before saving."
+        ),
+    )
+    is_complete: bool = Field(
+        default=True,
+        description="True if nama_bahan, jumlah, and harga are all present.",
+    )
+
+
+class BackendPurchaseItem(BaseModel):
+    """Item shape required by the fullstack backend (purchaseExtraction.interface.js)."""
+
+    nama_bahan: str = Field(description="Standard name for known items, raw name otherwise.")
+    jumlah: float = Field(gt=0, description="Quantity in `satuan` (standard unit for known items).")
+    satuan: str = Field(description="Unit matching the backend's satuan_bahan (base unit for known items).")
+    harga_satuan: float = Field(ge=0, description="Price per `satuan` in IDR; 0 if not mentioned.")
+    raw_item_name: str = ""
+    is_known_ingredient: bool = False
+    jumlah_asal: float = 0
+    satuan_asal: str = ""
+    total_harga_rp: int = 0
+    missing_fields: list[str] = Field(default_factory=list)
+    is_price_anomaly: bool = False
+    anomaly_reason: Optional[str] = None
+
+
+class BackendPurchaseResponse(BaseModel):
+    items: list[BackendPurchaseItem] = Field(min_length=1)
+    input_text: str
+    is_complete: bool
+    has_anomaly: bool
+    message: Optional[str] = None
+    raw_transcript: Optional[str] = None
+
+
+class TranscriptResponse(BaseModel):
+    transcript: str
+    audio_duration_sec: float
+    stt_latency_ms: int
 
 
 class ExtractionResponse(BaseModel):
-    status: str = Field(default="success")
+    status: str = Field(
+        default="success",
+        description="'success' if at least one item was found, 'no_items' if the input is not a shopping note.",
+    )
+    message: Optional[str] = Field(
+        default=None,
+        description="User-facing note when the input is rejected or items are incomplete.",
+    )
+    is_complete: bool = Field(
+        default=True,
+        description="True only if items exist and every item is complete. Do not save when False.",
+    )
     input_text: str = Field(description="Echo of the input text.")
     has_anomaly: bool = Field(
         default=False,
@@ -96,6 +150,8 @@ class ExtractionResponse(BaseModel):
     model_config = {"json_schema_extra": {
         "example": {
             "status": "success",
+            "message": None,
+            "is_complete": True,
             "input_text": "terigu segitiga biru 2 kilo 26 ribu",
             "has_anomaly": False,
             "total_pengeluaran_rp": 26000,
@@ -114,6 +170,8 @@ class ExtractionResponse(BaseModel):
                     "deviasi_harga_persen": 0.0,
                     "is_price_anomaly": False,
                     "anomaly_reason": None,
+                    "missing_fields": [],
+                    "is_complete": True,
                 }
             ],
             "latency_ms": 412,

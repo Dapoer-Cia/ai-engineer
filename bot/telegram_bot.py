@@ -133,28 +133,36 @@ def _format_response_message(data: dict, source: str = "text") -> str:
     items = data.get("items", [])
     if not items:
         lines.append("⚠️ Tidak ada item belanja yang terdeteksi\\.")
-        lines.append("Coba kirim ulang dengan pengucapan yang lebih jelas\\.")
+        lines.append("Pesan ini tidak dicatat\\. Contoh: _beli terigu 2 kilo 26 ribu_")
         return "\n".join(lines)
 
     lines.append("📦 *Daftar Belanja:*")
     for i, item in enumerate(items, 1):
+        missing = item.get("missing_fields") or []
         nama = item["nama_bahan"]
+        if "nama_bahan" in missing:
+            nama = "❓ Nama bahan belum diisi"
+        elif nama == "Lainnya" and item.get("raw_item_name"):
+            nama = f"Lainnya ({item['raw_item_name']})"
         jumlah_asal = item["jumlah_asal"]
         satuan_asal = item["satuan_asal"]
         jumlah_baku = item["jumlah_baku"]
         satuan_baku = item["satuan_baku"]
         harga = item["total_harga_rp"]
 
-        jumlah_str = f"{jumlah_asal:g} {satuan_asal}"
+        jumlah_str = f"{jumlah_asal:g} {satuan_asal}".strip()
         if satuan_asal.lower() != satuan_baku.lower():
             jumlah_str += f" ➜ {jumlah_baku:g} {satuan_baku}"
 
         lines.append(f"\n*{i}\\. {_escape_md(nama)}*")
-        lines.append(f"   ├ Jumlah: {_escape_md(jumlah_str)}")
+        if "jumlah" in missing:
+            lines.append("   ├ Jumlah: ❓ *belum diisi*")
+        else:
+            lines.append(f"   ├ Jumlah: {_escape_md(jumlah_str)}")
         if harga > 0:
             lines.append(f"   └ Harga: {_escape_md(_format_rupiah(harga))}")
         else:
-            lines.append("   └ Harga: _tidak disebutkan_")
+            lines.append("   └ Harga: ❓ *belum diisi*")
 
         if item.get("is_price_anomaly") and item.get("anomaly_reason"):
             lines.append(f"   ⚠️ _{_escape_md(item['anomaly_reason'])}_")
@@ -179,7 +187,25 @@ def _format_response_message(data: dict, source: str = "text") -> str:
             "Mohon cek kembali sebelum menyimpan\\._"
         )
 
+    if not _is_complete(data):
+        lines.append("")
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+        lines.append("❓ *ADA DATA YANG BELUM DIISI*")
+        lines.append(
+            "_Belum bisa disimpan\\. Kirim ulang pesannya lengkap dengan "
+            "nama bahan, jumlah, dan harga ya Bu\\._"
+        )
+
     return "\n".join(lines)
+
+
+def _is_complete(data: dict) -> bool:
+    """True if the extraction can be saved (has items and nothing is missing)."""
+    if not data.get("items"):
+        return False
+    if "is_complete" in data:
+        return bool(data["is_complete"])
+    return all(not item.get("missing_fields") for item in data["items"])
 
 
 def _escape_md(text: str) -> str:
@@ -196,13 +222,18 @@ async def _safe_delete(msg) -> None:
         pass
 
 
-def _build_confirm_keyboard(has_anomaly: bool = False) -> InlineKeyboardMarkup:
-    """Build [Save] [Cancel] inline keyboard."""
+def _build_confirm_keyboard(
+    has_anomaly: bool = False, can_save: bool = True
+) -> InlineKeyboardMarkup:
+    """Build [Save] [Cancel] inline keyboard; only [Cancel] when data is incomplete."""
+    cancel_btn = InlineKeyboardButton("❌ Batal", callback_data="action:cancel")
+    if not can_save:
+        return InlineKeyboardMarkup([[cancel_btn]])
     save_label = "✅ Simpan Tetap" if has_anomaly else "✅ Simpan"
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(save_label, callback_data="action:save"),
-            InlineKeyboardButton("❌ Batal", callback_data="action:cancel"),
+            cancel_btn,
         ]
     ])
 
@@ -486,11 +517,19 @@ async def _send_extraction_result(
     source: str,
 ) -> None:
     """Format extraction result, store pending draft, and send with confirm buttons."""
+    message_text = _format_response_message(data, source=source)
+
+    # Bukan catatan belanja: tolak tanpa tombol dan tanpa draft
+    if not data.get("items"):
+        context.user_data.pop(PENDING_KEY, None)
+        context.user_data.pop(PENDING_MSG_ID_KEY, None)
+        await update.message.reply_text(message_text, parse_mode=ParseMode.MARKDOWN_V2)
+        return
+
     context.user_data[PENDING_KEY] = data
 
     has_anomaly = data.get("has_anomaly", False)
-    message_text = _format_response_message(data, source=source)
-    keyboard = _build_confirm_keyboard(has_anomaly=has_anomaly)
+    keyboard = _build_confirm_keyboard(has_anomaly=has_anomaly, can_save=_is_complete(data))
 
     sent_msg = await update.message.reply_text(
         message_text,
@@ -514,6 +553,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 "⚠️ Data tidak ditemukan\\. Silakan kirim ulang\\.",
                 parse_mode=ParseMode.MARKDOWN_V2,
             )
+            return
+
+        # Pengaman: data yang belum lengkap tidak boleh tersimpan
+        if pending.get("is_complete") is False:
+            await query.edit_message_text(
+                "❓ Data belum lengkap, belum bisa disimpan\\.\n"
+                "Kirim ulang dengan nama bahan, jumlah, dan harga ya Bu\\.",
+                parse_mode=ParseMode.MARKDOWN_V2,
+            )
+            context.user_data.pop(PENDING_KEY, None)
+            context.user_data.pop(PENDING_MSG_ID_KEY, None)
             return
 
         try:
