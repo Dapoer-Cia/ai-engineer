@@ -3,6 +3,7 @@
 import logging
 import os
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -135,11 +136,14 @@ def _transcribe(wav_path: str) -> tuple[str, int]:
     return transcript, stt_latency_ms
 
 
-def transcribe_and_extract(
+def transcribe_audio(
     audio_bytes: bytes,
     original_filename: str,
-) -> ExtractionResponse:
-    """Convert audio, validate duration, transcribe via Whisper, and extract items via Groq."""
+) -> tuple[str, float, int]:
+    """Convert audio, validate duration, and transcribe via Whisper.
+
+    Returns (transcript, audio_duration_sec, stt_latency_ms).
+    """
     suffix = Path(original_filename).suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
         raise ValueError(
@@ -148,8 +152,9 @@ def transcribe_and_extract(
         )
 
     unique_id = uuid.uuid4().hex[:8]
-    tmp_input = f"/tmp/dapoer_cia_{unique_id}_in{suffix}"
-    tmp_wav = f"/tmp/dapoer_cia_{unique_id}_out.wav"
+    tmp_dir = tempfile.gettempdir()
+    tmp_input = os.path.join(tmp_dir, f"dapoer_cia_{unique_id}_in{suffix}")
+    tmp_wav = os.path.join(tmp_dir, f"dapoer_cia_{unique_id}_out.wav")
 
     try:
         with open(tmp_input, "wb") as f:
@@ -164,13 +169,7 @@ def transcribe_and_extract(
             transcript = ""
             logger.warning("Whisper returned an empty transcript.")
 
-        return extract_items(
-            text=transcript,
-            input_text_override=transcript,
-            raw_transcript=transcript,
-            audio_duration_sec=round(audio_duration_sec, 2),
-            stt_latency_ms=stt_latency_ms,
-        )
+        return transcript, round(audio_duration_sec, 2), stt_latency_ms
 
     finally:
         for tmp_path in (tmp_input, tmp_wav):
@@ -179,3 +178,20 @@ def transcribe_and_extract(
                     os.remove(tmp_path)
             except OSError as exc:
                 logger.warning("Failed to remove temp file %s: %s", tmp_path, exc)
+
+
+def transcribe_and_extract(
+    audio_bytes: bytes,
+    original_filename: str,
+) -> ExtractionResponse:
+    """Transcribe a voice note via Whisper, then extract items via Groq."""
+    transcript, audio_duration_sec, stt_latency_ms = transcribe_audio(
+        audio_bytes, original_filename
+    )
+    return extract_items(
+        text=transcript,
+        input_text_override=transcript,
+        raw_transcript=transcript,
+        audio_duration_sec=audio_duration_sec,
+        stt_latency_ms=stt_latency_ms,
+    )

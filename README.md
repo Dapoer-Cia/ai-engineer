@@ -55,6 +55,8 @@ GROQ_API_KEY=gsk_...
 GROQ_MODEL=qwen/qwen3.8-27b
 TELEGRAM_BOT_TOKEN=123456:ABC...
 AI_API_BASE_URL=http://localhost:8000
+# Opsional (wajib di production): secret untuk endpoint /api/v1/backend/*
+AI_SERVICE_API_KEY=isi-string-acak-panjang
 ```
 
 > **Catatan:** Jangan pernah commit file `.env`. Saat dijalankan via `docker compose`, `AI_API_BASE_URL` untuk container bot otomatis diarahkan ke `http://dapoer-cia-ai:8000`.
@@ -133,6 +135,8 @@ Contoh response (`200 OK`):
 ```json
 {
   "status": "success",
+  "message": null,
+  "is_complete": true,
   "input_text": "beli terigu segitiga biru 2 kilo 26 ribu sama telur sekilo 30 ribu",
   "has_anomaly": false,
   "total_pengeluaran_rp": 56000,
@@ -150,7 +154,9 @@ Contoh response (`200 OK`):
       "harga_acuan_rp": 13.0,
       "deviasi_harga_persen": 0.0,
       "is_price_anomaly": false,
-      "anomaly_reason": null
+      "anomaly_reason": null,
+      "missing_fields": [],
+      "is_complete": true
     }
   ],
   "latency_ms": 483,
@@ -160,6 +166,11 @@ Contoh response (`200 OK`):
   "llm_latency_ms": null
 }
 ```
+
+Penanganan input tidak lengkap / bukan belanja (uji U4):
+- Sistem **tidak menebak** data yang tidak disebut. Tiap item punya `missing_fields` (`"nama_bahan"`, `"jumlah"`, `"harga"`) dan `is_complete`.
+- Di level response: `is_complete: false` + `message` jika ada yang belum diisi. **Jangan simpan** selama `is_complete` masih `false`; minta user melengkapi dulu.
+- Kalimat di luar belanja (mis. `"besok libur ya"`) → `200` dengan `status: "no_items"`, `items: []`, dan `message` penjelasan.
 
 ### 4. Ekstraksi Belanja dari Voice Note (v2)
 - **`POST /api/v1/extract-voice`** (`multipart/form-data`)
@@ -175,6 +186,28 @@ Kode status error yang perlu ditangani client:
 - `400`: file kosong atau durasi audio di luar batas (`< 1.5s` atau `> 60s`).
 - `415`: format file audio tidak didukung.
 - `503`: konfigurasi API key / FFmpeg / Whisper belum siap.
+
+### 5. Integrasi Backend Express (`fullstack-developer`)
+
+Backend sudah punya colokan provider AI di
+`backend/src/modules/pembelian/services/purchaseExtraction.interface.js`. Provider siap pakai ada di
+[`integrations/fullstack-backend/aiProvider.js`](integrations/fullstack-backend/aiProvider.js):
+
+1. Salin ke `backend/src/modules/pembelian/services/aiProvider.js`.
+2. Tambahkan di `backend/src/server.js`: `import "./modules/pembelian/services/aiProvider.js";`
+3. Tambahkan ke `backend/.env`: `AI_SERVICE_URL=http://localhost:8000` dan `AI_SERVICE_API_KEY=` (sama dengan di sini).
+
+Endpoint yang dipakai provider (header `X-API-Key` jika `AI_SERVICE_API_KEY` diisi):
+
+- **`POST /api/v1/backend/extract-purchase`** — body `{"text": "..."}`, respons sesuai kontrak zod backend:
+  ```json
+  {"items": [{"nama_bahan": "Tepung terigu", "jumlah": 2000, "satuan": "gram", "harga_satuan": 13}]}
+  ```
+  - Bahan yang dikenal dikirim dalam **satuan baku** (gram/butir/liter/sdt/pouch) — satuan ini pasti cocok dengan `satuan_dasar` bahan di backend. Jadi admin cukup mendaftarkan bahan dengan nama & satuan dasar yang sama seperti tabel `Model & Guardrails`.
+  - Bahan tak dikenal dikirim dengan nama & satuan asli user (backend akan memberi saran kandidat).
+  - Harga tidak disebut → `harga_satuan: 0` + `missing_fields: ["harga"]` (admin melengkapi di draft).
+  - Nama bahan/jumlah tidak disebut, atau teks bukan belanja → `422` `{"detail": {"status", "message", "items"}}`; provider meneruskannya ke user sebagai `422` beserta pesannya.
+- **`POST /api/v1/backend/transcribe`** — `multipart/form-data` `file`, respons `{"transcript", "audio_duration_sec", "stt_latency_ms"}`. Dipakai provider speech-to-text; `referensi_audio` di backend harus URL http(s) ke file audio.
 
 ---
 
@@ -230,7 +263,7 @@ Jalankan seluruh unit & regression tests (tanpa membutuhkan internet atau API ke
 python3.11 -m pytest tests/ -v -m "not integration"
 ```
 
-Output yang diharapkan: **64 passed**.
+Output yang diharapkan: **92 passed**.
 Untuk menjalankan integration test langsung ke Groq API (butuh internet & `GROQ_API_KEY` valid):
 
 ```bash
@@ -256,7 +289,8 @@ Untuk tahap integrasi ke sistem produksi (Dashboard & Database **Neon PostgreSQL
 
 1. **Tim AI (Repository ini):**
    - Menjalankan AI engine secara *stateless* (prediksi MLP, STT Whisper, NLU Groq, guardrail ±15%).
-   - Pada prototype MVP, tombol **✅ Simpan** di `bot/storage.py` menulis ke file lokal `data/saved_transactions.json`. Saat integrasi Fullstack siap, cukup ganti implementasi `save_transaction()` untuk melakukan `POST` ke endpoint Backend Fullstack.
+   - Menyediakan endpoint kontrak backend (`/api/v1/backend/*`) dan provider JS siap colok (lihat bagian *Integrasi Backend Express*).
+   - Pada prototype MVP, tombol **✅ Simpan** di `bot/storage.py` masih menulis ke file lokal `data/saved_transactions.json`. Agar bot bisa langsung membuat draft di `POST /api/pembelian/draft`, backend perlu menyediakan cara autentikasi untuk bot (endpoint saat ini memakai login admin/JWT cookie).
 
 2. **Tim Data (Pemilik Master Data):**
    - Mengelola daftar bahan standar, satuan baku, dan harga acuan melalui template **Excel/CSV** (atau Google Sheet pada fase lanjutan).

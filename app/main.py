@@ -6,15 +6,25 @@ from typing import Dict, Any, Optional
 
 import joblib
 import numpy as np
-from fastapi import FastAPI, HTTPException
+import secrets
+
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from app.schemas.extraction import ExtractTextRequest, ExtractionResponse
+from app.core.config import settings
+from app.schemas.extraction import (
+    BackendPurchaseResponse,
+    ExtractTextRequest,
+    ExtractionResponse,
+    TranscriptResponse,
+)
+from app.services.backend_adapter import BackendContractError, to_backend_payload
 from app.services.extractor import extract_items
 from fastapi import UploadFile, File
 from app.services.transcriber import (
     transcribe_and_extract,
+    transcribe_audio,
     AudioDurationError,
     ALLOWED_EXTENSIONS,
 )
@@ -217,3 +227,85 @@ async def extract_voice(
     except Exception as exc:
         logger.exception("Unexpected error during extract-voice")
         raise HTTPException(status_code=500, detail="Internal server error.") from exc
+
+
+# ==============================================================================
+# Integrasi Backend Fullstack (Express) — kontrak purchaseExtraction.interface.js
+# ==============================================================================
+def require_backend_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
+    """Check X-API-Key when AI_SERVICE_API_KEY is configured."""
+    expected = settings.ai_service_api_key
+    if not expected:
+        return
+    if not x_api_key or not secrets.compare_digest(x_api_key, expected):
+        raise HTTPException(status_code=401, detail="API key tidak valid.")
+
+
+@app.post(
+    "/api/v1/backend/extract-purchase",
+    response_model=BackendPurchaseResponse,
+    summary="Extract purchase items in the backend's contract shape",
+    description=(
+        "Dipanggil oleh provider AI di backend Express. Mengembalikan "
+        "`items[] {nama_bahan, jumlah, satuan, harga_satuan}` yang lolos validasi zod backend. "
+        "422 jika teks bukan catatan belanja atau nama bahan/jumlah tidak disebutkan."
+    ),
+    tags=["Backend Integration"],
+    dependencies=[Depends(require_backend_api_key)],
+)
+def backend_extract_purchase(req: ExtractTextRequest) -> Dict[str, Any]:
+    try:
+        resp = extract_items(req.text)
+    except RuntimeError as exc:
+        logger.error("Configuration error: %s", exc)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        logger.warning("Invalid LLM response: %s", exc)
+        raise HTTPException(status_code=502, detail="Respons LLM tidak valid.") from exc
+    except Exception as exc:
+        logger.exception("Unexpected error during backend extract-purchase")
+        raise HTTPException(status_code=500, detail="Internal server error.") from exc
+
+    try:
+        return to_backend_payload(resp)
+    except BackendContractError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"status": exc.status, "message": exc.message, "items": exc.missing},
+        ) from exc
+
+
+@app.post(
+    "/api/v1/backend/transcribe",
+    response_model=TranscriptResponse,
+    summary="Speech-to-text only (for the backend's speech provider)",
+    tags=["Backend Integration"],
+    dependencies=[Depends(require_backend_api_key)],
+)
+async def backend_transcribe(
+    file: UploadFile = File(
+        ...,
+        description=f"Audio file. Supported formats: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
+    ),
+) -> Dict[str, Any]:
+    audio_bytes = await file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="File audio kosong.")
+
+    try:
+        transcript, duration, stt_ms = transcribe_audio(audio_bytes, file.filename or "audio.ogg")
+    except AudioDurationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        logger.error("Runtime error during transcribe: %s", exc)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error during transcribe")
+        raise HTTPException(status_code=500, detail="Internal server error.") from exc
+
+    if not transcript.strip():
+        raise HTTPException(status_code=422, detail="Suara tidak terdengar jelas, transkrip kosong.")
+
+    return {"transcript": transcript, "audio_duration_sec": duration, "stt_latency_ms": stt_ms}
