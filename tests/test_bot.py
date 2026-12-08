@@ -365,3 +365,132 @@ async def test_t23_callback_cancel():
     assert "batal" in edit_text.lower() or "Batal" in edit_text
     # user_data dibersihkan
     assert PENDING_KEY not in context.user_data
+
+
+# ---------------------------------------------------------------------------
+# /prediksi command
+# ---------------------------------------------------------------------------
+
+PREDICT_RESPONSE = {
+    "status": "success",
+    "input": {"jumlah_pouch": 30},
+    "is_extrapolation": False,
+    "warning": None,
+    "ringkasan_biaya": {
+        "total_biaya_bahan_rp": 342619,
+        "biaya_operasional_tetap_rp": 40000,
+        "total_biaya_produksi_rp": 382619,
+        "estimasi_hpp_per_pouch_rp": 12754,
+    },
+    "efisiensi_minyak": {
+        "prediksi_mlp_liter": 2.91,
+        "hitungan_linear_polos_liter": 4.5,
+        "penghematan_liter": 1.59,
+        "penghematan_biaya_rp": 38160,
+    },
+    "bahan_baku": [
+        {"key": "tepung_terigu_gr", "nama_bahan": "Tepung terigu", "jumlah": 1783,
+         "satuan": "gram", "harga_per_satuan_rp": 13.0, "estimasi_biaya_rp": 23179},
+        {"key": "minyak_goreng_l", "nama_bahan": "Minyak goreng", "jumlah": 2.91,
+         "satuan": "liter", "harga_per_satuan_rp": 24000.0, "estimasi_biaya_rp": 69840},
+    ],
+}
+
+
+class TestPrediksiHelpers:
+    @pytest.mark.parametrize("args,expected", [
+        (["30"], 30),
+        (["30", "pouch"], 30),
+        (["30pouch"], 30),
+        (["  7  "], 7),
+        ([], None),
+        (["abc"], None),
+        (["-5"], None),
+        (["2.5"], None),
+        (["30", "40"], None),
+    ])
+    def test_parse_pouch_arg(self, args, expected):
+        from bot.telegram_bot import _parse_pouch_arg
+        assert _parse_pouch_arg(args) == expected
+
+    def test_format_angka(self):
+        from bot.telegram_bot import _format_angka
+        assert _format_angka(1783) == "1.783"
+        assert _format_angka(2.91) == "2,91"
+        assert _format_angka(12.0) == "12"
+
+    def test_format_predict_message(self):
+        from bot.telegram_bot import _format_predict_message
+        msg = _format_predict_message(PREDICT_RESPONSE)
+        assert "30 Pouch" in msg
+        assert "1\.783 gram" in msg
+        assert "2,91 liter" in msg
+        assert "Rp 12\.754" in msg  # HPP per pouch
+        assert "Di luar data latih" not in msg
+
+    def test_format_predict_message_extrapolation(self):
+        from bot.telegram_bot import _format_predict_message
+        data = {**PREDICT_RESPONSE, "input": {"jumlah_pouch": 80},
+                "is_extrapolation": True, "warning": "Input 80 pouch melebihi batas."}
+        msg = _format_predict_message(data)
+        assert "Di luar data latih" in msg
+        assert "Input 80 pouch melebihi batas\." in msg
+
+
+class TestCmdPrediksi:
+    def _make_update(self) -> MagicMock:
+        update = MagicMock()
+        loading_msg = MagicMock()
+        loading_msg.delete = AsyncMock()
+        update.message.reply_text = AsyncMock(return_value=loading_msg)
+        update.effective_user.username = "bu_eka"
+        return update
+
+    def _make_context(self, args) -> MagicMock:
+        ctx = MagicMock()
+        ctx.args = args
+        ctx.user_data = {}
+        return ctx
+
+    @pytest.mark.asyncio
+    async def test_no_args_shows_usage(self):
+        from bot.telegram_bot import cmd_prediksi
+        update = self._make_update()
+        with patch("bot.telegram_bot._call_predict", new_callable=AsyncMock) as mock_api:
+            await cmd_prediksi(update, self._make_context([]))
+        mock_api.assert_not_called()
+        assert "/prediksi 30" in update.message.reply_text.call_args[0][0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("args", [["0"], ["501"]])
+    async def test_out_of_range_rejected(self, args):
+        from bot.telegram_bot import cmd_prediksi
+        update = self._make_update()
+        with patch("bot.telegram_bot._call_predict", new_callable=AsyncMock) as mock_api:
+            await cmd_prediksi(update, self._make_context(args))
+        mock_api.assert_not_called()
+        assert "antara" in update.message.reply_text.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_valid_calls_api_and_replies(self):
+        from bot.telegram_bot import cmd_prediksi
+        update = self._make_update()
+        context = self._make_context(["30"])
+        with patch("bot.telegram_bot._call_predict", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = PREDICT_RESPONSE
+            await cmd_prediksi(update, context)
+        mock_api.assert_called_once_with(30)
+        final_text = update.message.reply_text.call_args[0][0]
+        assert "Estimasi Bahan untuk 30 Pouch" in final_text
+        # Prediksi tidak boleh membuat draft transaksi belanja
+        assert "pending_transaction" not in context.user_data
+
+    @pytest.mark.asyncio
+    async def test_server_down_message(self):
+        import httpx
+        from bot.telegram_bot import cmd_prediksi
+        update = self._make_update()
+        with patch("bot.telegram_bot._call_predict", new_callable=AsyncMock) as mock_api:
+            mock_api.side_effect = httpx.ConnectError("refused")
+            await cmd_prediksi(update, self._make_context(["30"]))
+        assert "Tidak bisa terhubung" in update.message.reply_text.call_args[0][0]

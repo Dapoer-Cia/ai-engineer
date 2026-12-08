@@ -27,7 +27,7 @@
     "minyak_goreng_l",
     "packaging_pouch_pcs"
   ],
-  "trained_samples": 174,
+  "trained_samples": 175,
   "min_trained_pouch": 5,
   "max_trained_pouch": 50,
   "biaya_tetap_produksi_rp": 40000,
@@ -82,5 +82,23 @@
       "satuan": "pouch",
       "harga": 2800.0
     }
-  }
+  },
+  "dataset_file": "dataset_onde_ketawa_final_with_MLP.xlsx",
+  "outliers_removed": [
+    "PRD-014",
+    "PRD-019",
+    "PRD-021",
+    "PRD-060",
+    "PRD-062",
+    "PRD-064",
+    "PRD-088",
+    "PRD-089",
+    "PRD-106",
+    "PRD-115",
+    "PRD-121",
+    "PRD-149",
+    "PRD-218"
+  ],
+  "cv_mape_all_pct": 2.07,
+  "cv_mape_oil_pct": 2.81
 }

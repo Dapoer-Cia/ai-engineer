@@ -24,9 +24,11 @@ Service AI untuk proyek **Dapoer Cia** yang mencakup dua modul utama:
 │   └── requirements.txt
 ├── bot/
 │   ├── storage.py          # Prototype local JSON storage (data/saved_transactions.json)
-│   └── telegram_bot.py     # Telegram Bot (/start, /help, voice, text, Simpan/Batal)
+│   └── telegram_bot.py     # Telegram Bot (/start, /help, /prediksi, voice, text, Simpan/Batal)
 ├── model-research/
-│   └── 01_train_mlp_dapoer_cia.ipynb
+│   ├── data/               # Salinan lokal dataset dari repo data-scientist (di-ignore git)
+│   ├── 01_train_mlp_dapoer_cia.ipynb  # Riset & tuning model (Colab)
+│   └── train_mlp.py        # Latih ulang model dari dataset lokal + pembersihan data
 ├── tests/                  # Automated unit & regression tests (pytest)
 ├── .env.example            # Template environment variables
 ├── Dockerfile              # Image FastAPI + FFmpeg + Whisper
@@ -179,9 +181,31 @@ Kode status error yang perlu ditangani client:
 ## Model & Guardrails
 
 ### Model v1 (Estimasi Produksi)
-- **Algoritma:** Multi-Output `MLPRegressor` (`hidden_layer_sizes=(64, 32)`, `relu`, `alpha=0.01`, `solver="lbfgs"`).
-- **Evaluasi 5-Fold CV:** MAPE keseluruhan `2.00%`, MAPE minyak `2.52%`.
-- Detail riset ada di [model-research/01_train_mlp_dapoer_cia.ipynb](model-research/01_train_mlp_dapoer_cia.ipynb).
+
+**Masalah yang diselesaikan:** Bu Eka perlu tahu berapa banyak tiap bahan (dan biayanya) yang harus disiapkan sebelum produksi pre-order. Model menerima jumlah pouch, lalu memperkirakan kebutuhan 10 bahan sekaligus. Minyak goreng tidak naik lurus terhadap jumlah pouch (minyak bisa dipakai ulang dalam satu sesi), sehingga dipakai model non-linear.
+
+**Dataset:** `dataset_onde_ketawa_final_with_MLP.xlsx`, sheet `Data_Training_MLP` (188 batch produksi Jan 2024 – Sep 2026, 5–50 pouch per batch). Sumber: catatan produksi Dapoer Cia yang dirapikan tim Data Science, dipakai atas izin Bu Eka khusus untuk capstone. Jangan dibagikan di luar tim.
+
+File dataset dikelola tim Data Science di repo [Dapoer-Cia/data-scientist](https://github.com/Dapoer-Cia/data-scientist) dan **tidak** di-commit ke repo ini. Untuk melatih ulang, salin file tersebut ke `model-research/data/` (folder ini di-ignore git), atau arahkan dengan `--data <path>`.
+
+**Preprocessing** (otomatis di `train_mlp.py`):
+1. Cek rumus Excel sudah terhitung dan tidak ada sel kosong.
+2. Buang batch yang salah catat: salah satu bahan menyimpang >35% dari median batch dengan jumlah pouch sama (variasi wajar ±10%). Di dataset ini 13 batch terbuang, mis. wijen 10× resep, baking powder 0,1× resep, atau minyak 6 L untuk 40 pouch. Daftarnya tersimpan di `app/artifacts/model_metadata.json`.
+3. Split 80/20 terstratifikasi per jumlah pouch, lalu `StandardScaler` untuk input dan target.
+
+**Perbandingan model** (175 batch bersih, data uji 35 batch):
+
+| Model | MAPE semua bahan | R² | MAPE minyak | MAE minyak |
+|---|---:|---:|---:|---:|
+| Linear Regression (baseline) | 2,00% | 0,9935 | 4,20% | 0,095 L |
+| **MLP Regressor (dipakai)** | 2,02% | 0,9936 | **2,97%** | **0,074 L** |
+| Random Forest | 1,96% | 0,9936 | 2,99% | 0,075 L |
+
+MLP dipilih karena paling akurat untuk minyak (bahan paling mahal yang polanya non-linear) dan tetap masuk akal di atas 50 pouch. Random Forest tidak bisa memprediksi di luar rentang data latih (hasilnya mentok di nilai 50 pouch). 5-fold CV MLP: MAPE semua bahan 2,07%, MAPE minyak 2,81%. Target rencana uji U11 (selisih ≤15%) terpenuhi.
+
+- **Konfigurasi:** Multi-Output `MLPRegressor` (`hidden_layer_sizes=(64, 32)`, `relu`, `alpha=0.01`, `solver="lbfgs"`), hasil tuning di notebook.
+- **Latih ulang** setelah dataset diperbarui: `python model-research/train_mlp.py` (tambah `--dry-run` untuk evaluasi saja). Jika rumus Excel belum terhitung, buka file di Excel lalu Save dulu.
+- Detail riset & tuning: [model-research/01_train_mlp_dapoer_cia.ipynb](model-research/01_train_mlp_dapoer_cia.ipynb).
 
 ### Pipeline v2 (Ekstraksi Belanja)
 - **Speech-to-Text:** `faster-whisper` model `small` (`device="cpu"`, `compute_type="int8"`, `beam_size=1`) dengan `initial_prompt` kosakata dapur Indonesia.
@@ -190,6 +214,11 @@ Kode status error yang perlu ditangani client:
   - Konversi satuan otomatis ke satuan baku (`gram`, `butir`, `liter`, `sdt`, `pouch`, termasuk `1 pak pouch = 10 pouch`).
   - Deteksi anomali harga: menghitung deviasi `(harga_aktual - harga_acuan) / harga_acuan`; jika `|deviasi| > 15%`, `is_price_anomaly` dan `has_anomaly` diset `true`.
   - Bot Telegram mewajibkan konfirmasi tombol **[✅ Simpan]** / **[❌ Batal]** sebelum data dicatat.
+
+### Perintah Bot Telegram
+- `/start`, `/help`: sambutan dan panduan.
+- `/prediksi <jumlah pouch>` (mis. `/prediksi 30`): estimasi 10 bahan, total biaya produksi, dan HPP per pouch lewat `POST /api/v1/predict`. Input 1–500; di atas 50 pouch muncul peringatan ekstrapolasi.
+- Pesan teks atau voice note biasa: dicatat sebagai belanja, lalu dikonfirmasi dengan tombol Simpan/Batal.
 
 ---
 
