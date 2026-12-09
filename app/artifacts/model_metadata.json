@@ -83,7 +83,7 @@
       "harga": 2800.0
     }
   },
-  "dataset_file": "dataset_onde_ketawa_final_with_MLP.xlsx",
+  "dataset_file": "dataset_training_mlp.xlsx",
   "outliers_removed": [
     "PRD-014",
     "PRD-019",
@@ -99,6 +99,26 @@
     "PRD-149",
     "PRD-218"
   ],
-  "cv_mape_all_pct": 2.07,
-  "cv_mape_oil_pct": 2.81
+  "cv_mape_all_pct": 2.1,
+  "cv_mape_oil_pct": 2.8,
+  "test_metrics": {
+    "Linear Regression (baseline)": {
+      "mape_all": 2.0595,
+      "r2_all": 0.9932,
+      "mae_oil": 0.0947,
+      "mape_oil": 4.2029
+    },
+    "MLP Regressor (dipakai)": {
+      "mape_all": 2.1211,
+      "r2_all": 0.9933,
+      "mae_oil": 0.0743,
+      "mape_oil": 2.9778
+    },
+    "Random Forest": {
+      "mape_all": 2.0384,
+      "r2_all": 0.9933,
+      "mae_oil": 0.0745,
+      "mape_oil": 2.9861
+    }
+  }
 }

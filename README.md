@@ -217,9 +217,9 @@ Endpoint yang dipakai provider (header `X-API-Key` jika `AI_SERVICE_API_KEY` dii
 
 **Masalah yang diselesaikan:** Bu Eka perlu tahu berapa banyak tiap bahan (dan biayanya) yang harus disiapkan sebelum produksi pre-order. Model menerima jumlah pouch, lalu memperkirakan kebutuhan 10 bahan sekaligus. Minyak goreng tidak naik lurus terhadap jumlah pouch (minyak bisa dipakai ulang dalam satu sesi), sehingga dipakai model non-linear.
 
-**Dataset:** `dataset_onde_ketawa_final_with_MLP.xlsx`, sheet `Data_Training_MLP` (188 batch produksi Jan 2024 – Sep 2026, 5–50 pouch per batch). Sumber: catatan produksi Dapoer Cia yang dirapikan tim Data Science, dipakai atas izin Bu Eka khusus untuk capstone. Jangan dibagikan di luar tim.
+**Dataset:** `dataset_training_mlp.xlsx`, sheet `Data_Training_MLP` (188 batch produksi Jan 2024 – Sep 2026, 5–50 pouch per batch). Ini output resmi notebook `Data_Wrangling_&_EDA.ipynb` tim Data Science untuk tim AI. Sumber: catatan produksi Dapoer Cia, dipakai atas izin Bu Eka khusus untuk capstone. Jangan dibagikan di luar tim.
 
-File dataset dikelola tim Data Science di repo [Dapoer-Cia/data-scientist](https://github.com/Dapoer-Cia/data-scientist) dan **tidak** di-commit ke repo ini. Untuk melatih ulang, salin file tersebut ke `model-research/data/` (folder ini di-ignore git), atau arahkan dengan `--data <path>`.
+File dataset ada di repo [Dapoer-Cia/data-scientist](https://github.com/Dapoer-Cia/data-scientist) (folder `data_wrangling_&_eda/`) dan **tidak** di-commit ke repo ini. Untuk melatih ulang, salin file tersebut ke `model-research/data/` (folder ini di-ignore git), lalu jalankan `python model-research/train_mlp.py`, atau arahkan dengan `--data <path>`. Gunakan scikit-learn 1.6.1 (sama dengan `app/requirements.txt`) supaya artefak bisa dimuat di server.
 
 **Preprocessing** (otomatis di `train_mlp.py`):
 1. Cek rumus Excel sudah terhitung dan tidak ada sel kosong.
@@ -230,11 +230,18 @@ File dataset dikelola tim Data Science di repo [Dapoer-Cia/data-scientist](https
 
 | Model | MAPE semua bahan | R² | MAPE minyak | MAE minyak |
 |---|---:|---:|---:|---:|
-| Linear Regression (baseline) | 2,00% | 0,9935 | 4,20% | 0,095 L |
-| **MLP Regressor (dipakai)** | 2,02% | 0,9936 | **2,97%** | **0,074 L** |
-| Random Forest | 1,96% | 0,9936 | 2,99% | 0,075 L |
+| Linear Regression (baseline) | 2,06% | 0,9932 | 4,20% | 0,095 L |
+| **MLP Regressor (dipakai)** | 2,12% | 0,9933 | **2,98%** | **0,074 L** |
+| Random Forest | 2,04% | 0,9933 | 2,99% | 0,075 L |
 
-MLP dipilih karena paling akurat untuk minyak (bahan paling mahal yang polanya non-linear) dan tetap masuk akal di atas 50 pouch. Random Forest tidak bisa memprediksi di luar rentang data latih (hasilnya mentok di nilai 50 pouch). 5-fold CV MLP: MAPE semua bahan 2,07%, MAPE minyak 2,81%. Target rencana uji U11 (selisih ≤15%) terpenuhi.
+Ketiga model setara untuk rata-rata semua bahan (selisih <0,1 poin). Pembedanya ada di minyak goreng (bahan paling mahal yang polanya non-linear) dan di luar rentang data:
+- Linear Regression tidak bisa menangkap pola minyak (MAPE 4,20% vs 2,98%).
+- Random Forest sama akuratnya dengan MLP untuk minyak, tetapi tidak bisa memprediksi di luar rentang data latih: untuk input di atas 50 pouch hasilnya mentok di nilai 50 pouch, padahal API menerima hingga 500 pouch.
+- MLP menangkap pola minyak sekaligus tetap naik secara wajar di atas 50 pouch (dengan peringatan ekstrapolasi).
+
+5-fold CV MLP: MAPE semua bahan 2,10%, MAPE minyak 2,80%. Error data latih (≈2,0%) hampir sama dengan data uji, jadi model tidak overfitting. Target rencana uji U11 (selisih ≤15%) terpenuhi. Angka lengkap tersimpan di `test_metrics` pada `app/artifacts/model_metadata.json`.
+
+> **Beda angka dengan notebook tim DS (`model_prediksi/Model_Prediksi.ipynb`):** notebook DS tidak membuang 13 batch salah catat di langkah 2, sehingga MAPE semua model lebih tinggi (MLP 7,65%, Random Forest 4,48%). Dengan data yang sudah dibersihkan, ketiga model setara seperti tabel di atas.
 
 - **Konfigurasi:** Multi-Output `MLPRegressor` (`hidden_layer_sizes=(64, 32)`, `relu`, `alpha=0.01`, `solver="lbfgs"`), hasil tuning di notebook.
 - **Latih ulang** setelah dataset diperbarui: `python model-research/train_mlp.py` (tambah `--dry-run` untuk evaluasi saja). Jika rumus Excel belum terhitung, buka file di Excel lalu Save dulu.
