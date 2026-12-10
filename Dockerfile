@@ -2,6 +2,8 @@ FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
+# Writable model cache (Hugging Face Spaces runs the container as a non-root user)
+ENV HF_HOME=/tmp/huggingface
 
 WORKDIR /workspace
 

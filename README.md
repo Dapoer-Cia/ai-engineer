@@ -1,3 +1,13 @@
+---
+title: Dapoer Cia AI
+emoji: 🍪
+colorFrom: yellow
+colorTo: red
+sdk: docker
+app_port: 8000
+pinned: false
+---
+
 # Dapoer Cia — AI Service & Telegram Bot
 
 Service AI untuk proyek **Dapoer Cia** yang mencakup dua modul utama:
