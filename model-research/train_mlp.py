@@ -3,8 +3,9 @@
 Versi skrip dari notebook 01_train_mlp_dapoer_cia.ipynb, supaya bisa dijalankan
 ulang tanpa upload manual ke Colab. Konfigurasi model sama dengan notebook.
 
-Dataset dikelola tim Data Science di repo Dapoer-Cia/data-scientist, tidak di-commit
-ke repo ini. Salin file-nya ke model-research/data/ (di-ignore git) atau pakai --data.
+Dataset resmi: dataset_training_mlp.xlsx, output notebook Data_Wrangling_&_EDA.ipynb
+di repo Dapoer-Cia/data-scientist (folder data_wrangling_&_eda/). Tidak di-commit ke
+repo ini. Salin file-nya ke model-research/data/ (di-ignore git) atau pakai --data.
 
 Pakai:
     python model-research/train_mlp.py            # latih, evaluasi, simpan artefak
@@ -32,7 +33,7 @@ from sklearn.neural_network import MLPRegressor
 from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA = ROOT / "model-research" / "data" / "dataset_onde_ketawa_final_with_MLP.xlsx"
+DEFAULT_DATA = ROOT / "model-research" / "data" / "dataset_training_mlp.xlsx"
 ARTIFACTS_DIR = ROOT / "app" / "artifacts"
 SHEET = "Data_Training_MLP"
 
@@ -122,8 +123,10 @@ def main() -> None:
     }
     print(f"\nData latih {len(X_tr)} | data uji {len(X_te)}")
     print(f"{'Model':30s} {'MAPE semua':>11s} {'R2':>7s} {'MAPE minyak':>12s} {'MAE minyak':>11s}")
+    holdout = {}
     for name, model in models.items():
         m = evaluate(y_te, fit_predict(model, X_tr, y_tr, X_te), oil_idx)
+        holdout[name] = m
         print(f"{name:30s} {m['mape_all']:10.2f}% {m['r2_all']:7.4f} {m['mape_oil']:11.2f}% {m['mae_oil']:9.3f} L")
 
     # 2) 5-fold cross-validation untuk MLP
@@ -160,6 +163,9 @@ def main() -> None:
         "outliers_removed": df.loc[outliers, "id_batch"].tolist(),
         "cv_mape_all_pct": round(float(cv_all), 2),
         "cv_mape_oil_pct": round(float(cv_oil), 2),
+        "test_metrics": {
+            name: {k: round(float(v), 4) for k, v in m.items()} for name, m in holdout.items()
+        },
     })
     joblib.dump(final_model, ARTIFACTS_DIR / "mlp_dapoer_cia.joblib")
     joblib.dump(final_sx, ARTIFACTS_DIR / "scaler_x.joblib")
