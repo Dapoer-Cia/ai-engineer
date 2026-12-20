@@ -268,6 +268,104 @@ async def _call_extract_voice(audio_bytes: bytes, filename: str) -> dict:
         return resp.json()
 
 
+def _backend_enabled() -> bool:
+    """True if purchases go to the backend (Express) instead of local storage."""
+    return bool(settings.backend_api_url and settings.telegram_bot_api_key)
+
+
+def _backend_headers(update: Update) -> dict[str, str]:
+    """Bot auth + idempotency so a retried Telegram message is never recorded twice."""
+    msg = update.message
+    return {
+        "X-Bot-Key": settings.telegram_bot_api_key,
+        "Idempotency-Key": f"tg-{msg.chat_id}-{msg.message_id}",
+    }
+
+
+async def _post_purchase_text(update: Update, text: str) -> dict:
+    """POST /pembelian/draft: backend extracts, validates, and saves the purchase."""
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.post(
+            f"{settings.backend_api_url.rstrip('/')}/pembelian/draft",
+            headers=_backend_headers(update),
+            json={
+                "sumber_input": "telegram",
+                "metode_input": "teks",
+                "input_asli": text,
+                "telegram_user_id": str(update.effective_user.id),
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()["data"]
+
+
+async def _post_purchase_voice(update: Update, audio_bytes: bytes) -> dict:
+    """POST /pembelian/draft/voice: backend transcribes, extracts, and saves the purchase."""
+    async with httpx.AsyncClient(timeout=180.0) as client:
+        resp = await client.post(
+            f"{settings.backend_api_url.rstrip('/')}/pembelian/draft/voice",
+            params={"sumber_input": "telegram"},
+            headers={**_backend_headers(update), "Content-Type": "audio/ogg"},
+            content=audio_bytes,
+        )
+        resp.raise_for_status()
+        return resp.json()["data"]
+
+
+def _format_saved_purchase(data: dict) -> str:
+    """Format backend response {draft, pembelian, idempotent_replayed} → MarkdownV2."""
+    pembelian = data.get("pembelian") or {}
+    draft = data.get("draft") or {}
+    lines: list[str] = []
+
+    if draft.get("transkrip"):
+        lines += ["🎙️ *Transkripsi:*", f'_"{_escape_md(draft["transkrip"])}"_', ""]
+
+    lines.append("✅ *Belanja berhasil dicatat\\!*")
+    for item in pembelian.get("items", []):
+        satuan = item.get("simbol_satuan") or item.get("nama_satuan") or item.get("satuan_input") or ""
+        jumlah = f"{_format_angka(item.get('jumlah') or 0)} {satuan}".strip()
+        lines.append(
+            f"• {_escape_md(item.get('nama_bahan') or '-')}: {_escape_md(jumlah)} "
+            f"\\({_escape_md(_format_rupiah(item.get('subtotal') or 0))}\\)"
+        )
+
+    lines += ["", f"💰 *Total: {_escape_md(_format_rupiah(pembelian.get('total_pembelian') or 0))}*"]
+    if data.get("idempotent_replayed"):
+        lines += ["", "_Pesan ini sudah pernah dicatat, tidak disimpan dua kali\\._"]
+    return "\n".join(lines)
+
+
+def _format_http_error(exc: httpx.HTTPStatusError, what: str) -> str:
+    """Turn an AI/backend error response into a MarkdownV2 message for Bu Eka."""
+    body: dict = {}
+    try:
+        body = exc.response.json()
+    except Exception:
+        pass
+    status = exc.response.status_code
+
+    if status in (401, 403):
+        logger.error("Backend menolak kredensial bot (%d): %s", status, body.get("message"))
+        return (
+            "❌ Bot belum diizinkan menyimpan ke sistem\\.\n"
+            "_Hubungi admin untuk cek TELEGRAM\\_BOT\\_API\\_KEY\\._"
+        )
+
+    if status == 422 and isinstance(body.get("errors"), list):
+        lines = ["❓ *Belanja belum bisa dicatat:*"]
+        lines += [f"• {_escape_md(e.get('message', ''))}" for e in body["errors"]]
+        lines += ["", "_Kirim ulang dengan nama bahan, jumlah, satuan, dan harga yang jelas ya Bu\\._"]
+        return "\n".join(lines)
+
+    detail = body.get("message") or body.get("detail") or str(exc)
+    return (
+        f"❌ Gagal memproses {what}\\.\n"
+        f"_{_escape_md(str(detail))}_\n\n"
+        f"Coba kirim ulang ya Bu\\!"
+    )
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /start command."""
     name = update.effective_user.first_name or "Bu"
@@ -300,10 +398,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "*Merek yang dikenali:*\n"
         "Segitiga Biru, Bogasari, Bimoli, Blue Band, Palmia, Claris, "
         "Koepoe\\-Koepoe, Dolphin, dan banyak lagi\\.\n\n"
-        "*Setelah bot tampilkan hasil:*\n"
-        "✅ Klik *Simpan* jika data sudah benar\n"
-        "❌ Klik *Batal* untuk abaikan\n\n"
-        "⚠️ Jika ada peringatan harga, mohon cek ulang sebelum simpan\\.\n\n"
+        "*Setelah dikirim:*\n"
+        "✅ Belanja langsung dicatat ke sistem dan stok bertambah\n"
+        "❓ Kalau bahan/satuan belum dikenali, bot minta kirim ulang\n\n"
         "*Estimasi Bahan Produksi:*\n"
         "Ketik `/prediksi <jumlah pouch>`, contoh `/prediksi 30`\\.\n"
         "Bot akan hitung kebutuhan 10 bahan, total biaya, dan HPP per pouch\\.",
@@ -417,21 +514,22 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             update.effective_user.username,
         )
 
+        if _backend_enabled():
+            data = await _post_purchase_voice(update, bytes(audio_bytes))
+            await _safe_delete(loading_msg)
+            await update.message.reply_text(
+                _format_saved_purchase(data), parse_mode=ParseMode.MARKDOWN_V2
+            )
+            return
+
         data = await _call_extract_voice(bytes(audio_bytes), "voice_note.ogg")
         await _safe_delete(loading_msg)
         await _send_extraction_result(update, context, data, source="voice")
 
     except httpx.HTTPStatusError as exc:
         await _safe_delete(loading_msg)
-        detail = ""
-        try:
-            detail = exc.response.json().get("detail", "")
-        except Exception:
-            pass
         await update.message.reply_text(
-            f"❌ Gagal memproses voice note\\.\n"
-            f"_{_escape_md(detail or str(exc))}_\n\n"
-            f"Coba kirim ulang ya Bu\\!",
+            _format_http_error(exc, "voice note"),
             parse_mode=ParseMode.MARKDOWN_V2,
         )
     except httpx.TimeoutException:
@@ -445,7 +543,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     except httpx.RequestError:
         await _safe_delete(loading_msg)
         await update.message.reply_text(
-            "❌ Tidak bisa terhubung ke server AI\\.\n"
+            "❌ Tidak bisa terhubung ke server\\.\n"
             "Pastikan server sudah berjalan, lalu coba lagi\\.",
             parse_mode=ParseMode.MARKDOWN_V2,
         )
@@ -470,34 +568,35 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
     try:
+        if _backend_enabled():
+            data = await _post_purchase_text(update, text)
+            await _safe_delete(loading_msg)
+            await update.message.reply_text(
+                _format_saved_purchase(data), parse_mode=ParseMode.MARKDOWN_V2
+            )
+            return
+
         data = await _call_extract_text(text)
         await _safe_delete(loading_msg)
         await _send_extraction_result(update, context, data, source="text")
 
     except httpx.HTTPStatusError as exc:
         await _safe_delete(loading_msg)
-        detail = ""
-        try:
-            detail = exc.response.json().get("detail", "")
-        except Exception:
-            pass
         await update.message.reply_text(
-            f"❌ Gagal memproses pesan\\.\n"
-            f"_{_escape_md(detail or str(exc))}_\n\n"
-            f"Coba kirim ulang ya Bu\\!",
+            _format_http_error(exc, "pesan"),
             parse_mode=ParseMode.MARKDOWN_V2,
         )
     except httpx.TimeoutException:
         await _safe_delete(loading_msg)
         await update.message.reply_text(
-            "⏱️ Server AI terlalu lama merespons \\(timeout\\)\\.\n"
+            "⏱️ Server terlalu lama merespons \\(timeout\\)\\.\n"
             "Silakan coba kirim ulang ya Bu\\!",
             parse_mode=ParseMode.MARKDOWN_V2,
         )
     except httpx.RequestError:
         await _safe_delete(loading_msg)
         await update.message.reply_text(
-            "❌ Tidak bisa terhubung ke server AI\\.\n"
+            "❌ Tidak bisa terhubung ke server\\.\n"
             "Pastikan server sudah berjalan, lalu coba lagi\\.",
             parse_mode=ParseMode.MARKDOWN_V2,
         )
@@ -621,6 +720,10 @@ def main() -> None:
 
     logger.info("Memulai Dapoer Cia Bot (polling mode)...")
     logger.info("API URL: %s", settings.ai_api_base_url)
+    logger.info(
+        "Pencatatan pembelian: %s",
+        settings.backend_api_url if _backend_enabled() else "lokal (BACKEND_API_URL/TELEGRAM_BOT_API_KEY kosong)",
+    )
 
     app = Application.builder().token(token).build()
 
