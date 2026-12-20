@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     ai_api_base_url: str = "http://localhost:8000"
     # Shared secret for /api/v1/backend/* (header X-API-Key). Empty = no check (dev only).
     ai_service_api_key: str = ""
+    # Backend (Vercel) yang dipanggil bot Telegram
+    backend_api_url: str = ""
+    telegram_bot_api_key: str = ""
 
 
 @lru_cache(maxsize=1)
