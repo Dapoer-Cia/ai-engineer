@@ -12,6 +12,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -39,6 +40,8 @@ VOICE_MAX_DURATION_SEC: int = 60
 
 PENDING_KEY = "pending_transaction"
 PENDING_MSG_ID_KEY = "pending_msg_id"
+# Pesan konfirmasi terakhir yang sudah selesai; ketukan tombol berulang diabaikan
+DONE_MSG_ID_KEY = "done_msg_id"
 
 # Batas input sama dengan PredictRequest di app/main.py
 PREDICT_MIN_POUCH: int = 1
@@ -273,40 +276,47 @@ def _backend_enabled() -> bool:
     return bool(settings.backend_api_url and settings.telegram_bot_api_key)
 
 
-def _backend_headers(update: Update) -> dict[str, str]:
-    """Bot auth + idempotency so a retried Telegram message is never recorded twice."""
-    msg = update.message
+def _to_backend_item(item: dict) -> dict:
+    """Map one extracted item to the backend contract (same rules as app/services/backend_adapter.py)."""
+    if item.get("is_known_ingredient"):
+        nama, jumlah, satuan = item["nama_bahan"], item["jumlah_baku"], item["satuan_baku"]
+    else:
+        nama, jumlah, satuan = item["raw_item_name"], item["jumlah_asal"], item["satuan_asal"]
     return {
-        "X-Bot-Key": settings.telegram_bot_api_key,
-        "Idempotency-Key": f"tg-{msg.chat_id}-{msg.message_id}",
+        "nama_bahan": nama,
+        "jumlah": round(jumlah, 4),
+        "satuan": (satuan or "").strip() or "unit",
+        "harga_satuan": round(item["total_harga_rp"] / jumlah, 4),
     }
 
 
-async def _post_purchase_text(update: Update, text: str) -> dict:
-    """POST /pembelian/draft: backend extracts, validates, and saves the purchase."""
+def _build_purchase_request(update: Update, data: dict, source: str, text: str) -> dict:
+    """Prepare the backend request now, so Simpan sends exactly what the preview shows."""
+    msg = update.message
+    is_voice = source == "voice"
+    body = {
+        "sumber_input": "telegram",
+        "metode_input": "suara" if is_voice else "teks",
+        "input_asli": text,
+        "telegram_user_id": str(update.effective_user.id),
+        "items": [_to_backend_item(item) for item in data["items"]],
+    }
+    if is_voice:
+        body["transkrip"] = text
+    # Key dari pesan asli: tekan Simpan ulang setelah timeout tidak mencatat dua kali
+    return {"idempotency_key": f"tg-{msg.chat_id}-{msg.message_id}", "body": body}
+
+
+async def _post_purchase(request: dict) -> dict:
+    """POST /pembelian/draft: backend validates and saves the confirmed purchase."""
     async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post(
             f"{settings.backend_api_url.rstrip('/')}/pembelian/draft",
-            headers=_backend_headers(update),
-            json={
-                "sumber_input": "telegram",
-                "metode_input": "teks",
-                "input_asli": text,
-                "telegram_user_id": str(update.effective_user.id),
+            headers={
+                "X-Bot-Key": settings.telegram_bot_api_key,
+                "Idempotency-Key": request["idempotency_key"],
             },
-        )
-        resp.raise_for_status()
-        return resp.json()["data"]
-
-
-async def _post_purchase_voice(update: Update, audio_bytes: bytes) -> dict:
-    """POST /pembelian/draft/voice: backend transcribes, extracts, and saves the purchase."""
-    async with httpx.AsyncClient(timeout=180.0) as client:
-        resp = await client.post(
-            f"{settings.backend_api_url.rstrip('/')}/pembelian/draft/voice",
-            params={"sumber_input": "telegram"},
-            headers={**_backend_headers(update), "Content-Type": "audio/ogg"},
-            content=audio_bytes,
+            json=request["body"],
         )
         resp.raise_for_status()
         return resp.json()["data"]
@@ -399,8 +409,10 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Segitiga Biru, Bogasari, Bimoli, Blue Band, Palmia, Claris, "
         "Koepoe\\-Koepoe, Dolphin, dan banyak lagi\\.\n\n"
         "*Setelah dikirim:*\n"
-        "✅ Belanja langsung dicatat ke sistem dan stok bertambah\n"
-        "❓ Kalau bahan/satuan belum dikenali, bot minta kirim ulang\n\n"
+        "Cek dulu hasil bacaannya, lalu:\n"
+        "✅ *Simpan*: belanja dicatat ke sistem\n"
+        "❌ *Batal*: tidak ada yang dicatat\n"
+        "❓ Kalau datanya belum lengkap, bot minta kirim ulang\n\n"
         "*Estimasi Bahan Produksi:*\n"
         "Ketik `/prediksi <jumlah pouch>`, contoh `/prediksi 30`\\.\n"
         "Bot akan hitung kebutuhan 10 bahan, total biaya, dan HPP per pouch\\.",
@@ -514,14 +526,6 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             update.effective_user.username,
         )
 
-        if _backend_enabled():
-            data = await _post_purchase_voice(update, bytes(audio_bytes))
-            await _safe_delete(loading_msg)
-            await update.message.reply_text(
-                _format_saved_purchase(data), parse_mode=ParseMode.MARKDOWN_V2
-            )
-            return
-
         data = await _call_extract_voice(bytes(audio_bytes), "voice_note.ogg")
         await _safe_delete(loading_msg)
         await _send_extraction_result(update, context, data, source="voice")
@@ -568,17 +572,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
     try:
-        if _backend_enabled():
-            data = await _post_purchase_text(update, text)
-            await _safe_delete(loading_msg)
-            await update.message.reply_text(
-                _format_saved_purchase(data), parse_mode=ParseMode.MARKDOWN_V2
-            )
-            return
-
         data = await _call_extract_text(text)
         await _safe_delete(loading_msg)
-        await _send_extraction_result(update, context, data, source="text")
+        await _send_extraction_result(update, context, data, source="text", text=text)
 
     except httpx.HTTPStatusError as exc:
         await _safe_delete(loading_msg)
@@ -614,6 +610,7 @@ async def _send_extraction_result(
     context: ContextTypes.DEFAULT_TYPE,
     data: dict,
     source: str,
+    text: str = "",
 ) -> None:
     """Format extraction result, store pending draft, and send with confirm buttons."""
     message_text = _format_response_message(data, source=source)
@@ -625,7 +622,12 @@ async def _send_extraction_result(
         await update.message.reply_text(message_text, parse_mode=ParseMode.MARKDOWN_V2)
         return
 
-    context.user_data[PENDING_KEY] = data
+    pending = dict(data)
+    if _backend_enabled() and _is_complete(data):
+        pending["backend_request"] = _build_purchase_request(
+            update, data, source, text or data.get("raw_transcript") or data.get("input_text") or ""
+        )
+    context.user_data[PENDING_KEY] = pending
 
     has_anomaly = data.get("has_anomaly", False)
     keyboard = _build_confirm_keyboard(has_anomaly=has_anomaly, can_save=_is_complete(data))
@@ -638,6 +640,48 @@ async def _send_extraction_result(
     context.user_data[PENDING_MSG_ID_KEY] = sent_msg.message_id
 
 
+async def _save_to_backend(query, context: ContextTypes.DEFAULT_TYPE, pending: dict) -> None:
+    """Send the confirmed purchase to the backend; keep the buttons only if a retry can help."""
+    retry = False
+    try:
+        data = await _post_purchase(pending["backend_request"])
+        if data.get("pembelian"):
+            text = _format_saved_purchase(data)
+        else:
+            logger.error("Backend membalas draft tanpa pembelian: %s", data.get("draft"))
+            text = (
+                "❌ Belanja *belum tercatat*\\.\n"
+                "_Kirim ulang pesannya ya Bu\\. Kalau masih gagal, hubungi admin\\._"
+            )
+    except httpx.HTTPStatusError as exc:
+        retry = exc.response.status_code >= 500 or exc.response.status_code == 429
+        text = "⏱️ Server sedang bermasalah\\." if retry else _format_http_error(exc, "belanja")
+    except httpx.RequestError:
+        # Termasuk timeout: mungkin sudah tersimpan, tapi idempotency key membuat ulang tetap aman
+        retry = True
+        text = "⏱️ Server belum merespons\\."
+    except Exception:
+        logger.exception("Gagal menyimpan ke backend")
+        retry = True
+        text = "❌ Terjadi kesalahan tidak terduga\\."
+
+    if retry:
+        text += "\n\nTekan *Simpan* lagi ya Bu, tidak akan tercatat dua kali\\."
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Simpan lagi", callback_data="action:save")]])
+    else:
+        keyboard = None
+        context.user_data[DONE_MSG_ID_KEY] = query.message.message_id
+        context.user_data.pop(PENDING_KEY, None)
+        context.user_data.pop(PENDING_MSG_ID_KEY, None)
+
+    try:
+        await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=keyboard)
+    except BadRequest as exc:
+        # Telegram menolak edit kalau isi pesannya sama persis (gagal dua kali berturut-turut)
+        if "not modified" not in str(exc).lower():
+            raise
+
+
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle inline keyboard confirmation (save or cancel)."""
     query = update.callback_query
@@ -645,6 +689,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     action = query.data
     pending = context.user_data.get(PENDING_KEY)
+    msg_id = query.message.message_id
+
+    if msg_id == context.user_data.get(DONE_MSG_ID_KEY):
+        return
+
+    # Tombol di pesan lama tidak boleh menyimpan/membatalkan belanja yang lebih baru
+    if pending and msg_id != context.user_data.get(PENDING_MSG_ID_KEY):
+        await query.edit_message_text(
+            "⚠️ Catatan ini sudah diganti pesan yang lebih baru\\.\n"
+            "Kirim ulang kalau belum tercatat ya Bu\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+        return
 
     if action == "action:save":
         if not pending:
@@ -665,6 +722,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             context.user_data.pop(PENDING_MSG_ID_KEY, None)
             return
 
+        if pending.get("backend_request"):
+            await _save_to_backend(query, context, pending)
+            return
+
+        context.user_data[DONE_MSG_ID_KEY] = msg_id
         try:
             save_transaction(pending)
             count = get_transaction_count()
@@ -694,6 +756,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             context.user_data.pop(PENDING_MSG_ID_KEY, None)
 
     elif action == "action:cancel":
+        context.user_data[DONE_MSG_ID_KEY] = msg_id
         context.user_data.pop(PENDING_KEY, None)
         context.user_data.pop(PENDING_MSG_ID_KEY, None)
 
