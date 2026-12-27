@@ -306,6 +306,7 @@ async def test_t22_callback_save():
     query.answer = AsyncMock()
     query.edit_message_text = AsyncMock()
     query.data = "action:save"
+    query.message.message_id = 42
 
     update = MagicMock()
     update.callback_query = query
@@ -343,6 +344,7 @@ async def test_t23_callback_cancel():
     query.answer = AsyncMock()
     query.edit_message_text = AsyncMock()
     query.data = "action:cancel"
+    query.message.message_id = 42
 
     update = MagicMock()
     update.callback_query = query
